@@ -1,0 +1,340 @@
+=== settings.gradle ===
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    repositories {
+        google()
+        mavenCentral()
+        maven { url 'https://alphacephei.com/maven/' }
+    }
+}
+rootProject.name = "AVI"
+include ':app'
+=== build.gradle ===
+plugins {
+    id 'com.android.application' version '8.5.2' apply false
+}
+=== gradle.properties ===
+org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+android.useAndroidX=true
+android.nonTransitiveRClass=true
+=== app/build.gradle ===
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.avi.assistant'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.avi.assistant'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'net.java.dev.jna:jna:5.13.0@aar'
+    implementation 'com.alphacephei:vosk-android:0.3.47'
+}
+=== app/src/main/AndroidManifest.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@android:drawable/sym_def_app_icon"
+        android:label="AVI"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".AviService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+    </application>
+</manifest>
+=== app/src/main/java/com/avi/assistant/MainActivity.java ===
+package com.avi.assistant;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.text.InputType;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.ArrayList;
+
+public class MainActivity extends Activity {
+
+    private EditText urlInput;
+    private EditText tokenInput;
+    private TextView status;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean resumed = false;
+
+    private final Runnable tick = new Runnable() {
+        @Override
+        public void run() {
+            refresh();
+            if (resumed) {
+                handler.postDelayed(this, 1000);
+            }
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        SharedPreferences sp = getSharedPreferences("avi", MODE_PRIVATE);
+        float density = getResources().getDisplayMetrics().density;
+        int pad = (int) (20 * density);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(pad, pad, pad, pad);
+
+        TextView title = new TextView(this);
+        title.setText("AVI");
+        title.setTextSize(30);
+        root.addView(title);
+
+        status = new TextView(this);
+        status.setTextSize(16);
+        status.setPadding(0, pad / 2, 0, pad / 2);
+        root.addView(status);
+
+        urlInput = new EditText(this);
+        urlInput.setHint("Worker URL (https://....workers.dev)");
+        urlInput.setSingleLine(true);
+        urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        urlInput.setText(sp.getString("url", ""));
+        root.addView(urlInput);
+
+        tokenInput = new EditText(this);
+        tokenInput.setHint("App token (AVI_APP_TOKEN)");
+        tokenInput.setSingleLine(true);
+        tokenInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        tokenInput.setText(sp.getString("token", ""));
+        root.addView(tokenInput);
+
+        Button start = new Button(this);
+        start.setText("Start AVI");
+        start.setOnClickListener(v -> startAvi());
+        root.addView(start);
+
+        Button stop = new Button(this);
+        stop.setText("Stop AVI");
+        stop.setOnClickListener(v -> {
+            stopService(new Intent(MainActivity.this, AviService.class));
+            refresh();
+        });
+        root.addView(stop);
+
+        Button battery = new Button(this);
+        battery.setText("Battery: Unrestricted karo");
+        battery.setOnClickListener(v -> openBattery());
+        root.addView(battery);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(root);
+        setContentView(scroll);
+        refresh();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        resumed = true;
+        handler.post(tick);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        resumed = false;
+        handler.removeCallbacks(tick);
+    }
+
+    private void refresh() {
+        String s = AviService.running ? "Service: chal rahi hai" : "Service: band";
+        status.setText(s + "\n" + AviService.statusText);
+    }
+
+    private void toast(String m) {
+        Toast.makeText(this, m, Toast.LENGTH_LONG).show();
+    }
+
+    private void startAvi() {
+        String url = urlInput.getText().toString().trim();
+        String token = tokenInput.getText().toString().trim();
+        if (!url.startsWith("https://") || token.length() < 16) {
+            toast("Worker URL (https:// se shuru) aur kam se kam 16 akshar ka token daalo");
+            return;
+        }
+        getSharedPreferences("avi", MODE_PRIVATE)
+                .edit()
+                .putString("url", url)
+                .putString("token", token)
+                .apply();
+
+        ArrayList<String> need = new ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            need.add(Manifest.permission.RECORD_AUDIO);
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            need.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (!need.isEmpty()) {
+            requestPermissions(need.toArray(new String[0]), 1);
+            return;
+        }
+        launch();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(code, perms, results);
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            launch();
+        } else {
+            toast("Mic permission ke bina AVI nahi sun sakta");
+        }
+    }
+
+    private void launch() {
+        startForegroundService(new Intent(this, AviService.class));
+        refresh();
+    }
+
+    private void openBattery() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                toast("Battery pehle se Unrestricted hai");
+            } else {
+                Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+            }
+        } catch (Exception e) {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        }
+    }
+}
+=== app/src/main/java/com/avi/assistant/AviService.java ===
+package com.avi.assistant;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
+import android.media.MediaPlayer;
+import android.media.ToneGenerator;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+
+import org.json.JSONObject;
+import org.vosk.Model;
+import org.vosk.Recognizer;
+import org.vosk.android.SpeechService;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+public class AviService extends Service {
+
+    static volatile boolean running = false;
+    static volatile String statusText = "Band hai";
+
+    private static final String CHANNEL = "avi_listen";
+    private static final int WAKE = 0;
+    private static final int CMD = 1;
+    private static final int BUSY = 2;
+    private static final String GRAMMAR =
+            "[\"hey avi\", \"avi\", \"hey ravi\", \"hey abhi\", \"a v i\", \"[unk]\"]";
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+
+    private PowerManager.WakeLock wakeLock;
+    private Model model;
+    private Recognizer wakeRec;
+    private SpeechService speech;
+    private SpeechRecognizer cmdRec;
