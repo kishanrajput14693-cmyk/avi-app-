@@ -1,0 +1,309 @@
+            if (n.isEditable()) {
+                return n;
+            }
+            for (int i = n.getChildCount() - 1; i >= 0; i--) {
+                AccessibilityNodeInfo c = n.getChild(i);
+                if (c != null) {
+                    stack.push(c);
+                }
+            }
+        }
+        return null;
+    }
+
+    // ---------------------------------------------------------------- phone buttons
+
+    boolean system(String name) {
+        if ("back".equals(name)) {
+            return performGlobalAction(GLOBAL_ACTION_BACK);
+        } else if ("home".equals(name)) {
+            return performGlobalAction(GLOBAL_ACTION_HOME);
+        } else if ("recents".equals(name)) {
+            return performGlobalAction(GLOBAL_ACTION_RECENTS);
+        } else if ("notifications".equals(name)) {
+            return performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS);
+        } else if ("screenshot".equals(name) && Build.VERSION.SDK_INT >= 28) {
+            return performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT);
+        } else if ("lock".equals(name) && Build.VERSION.SDK_INT >= 28) {
+            return performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
+        }
+        return false;
+    }
+}
+=== app/src/main/java/com/avi/assistant/Actions.java ===
+package com.avi.assistant;
+
+import android.Manifest;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.AlarmClock;
+import android.provider.ContactsContract;
+
+import org.json.JSONObject;
+
+import java.net.URLEncoder;
+import java.util.List;
+
+final class Actions {
+
+    private Actions() {
+    }
+
+    // UI steps run one after another with a gap, so apps get time to open
+    private static final Handler H = new Handler(Looper.getMainLooper());
+    private static long nextAt = 0;
+
+    private static void schedule(Runnable r, long gap) {
+        long now = SystemClock.uptimeMillis();
+        if (nextAt < now) {
+            nextAt = now;
+        }
+        H.postAtTime(r, nextAt);
+        nextAt += gap;
+    }
+
+    private static void report(String msg) {
+        AviService.statusText = msg;
+    }
+
+    private static String needAccess() {
+        return "Accessibility allow nahi hai. App mein 'Accessibility allow karo' dabao";
+    }
+
+    static String run(Context c, JSONObject a) {
+        try {
+            String type = a.optString("type", "");
+            if (type.equals("alarm")) {
+                return alarm(c, a);
+            } else if (type.equals("timer")) {
+                return timer(c, a);
+            } else if (type.equals("call")) {
+                return call(c, a);
+            } else if (type.equals("youtube")) {
+                return youtube(c, a);
+            } else if (type.equals("open_app")) {
+                return openApp(c, a);
+            } else if (type.equals("tap")) {
+                return uiTap(a);
+            } else if (type.equals("type")) {
+                return uiType(a);
+            } else if (type.equals("swipe")) {
+                return uiSwipe(a);
+            } else if (type.equals("system")) {
+                return uiSystem(a);
+            } else if (type.equals("like")) {
+                return uiLike();
+            } else if (type.equals("wait")) {
+                return uiWait(a);
+            } else if (type.equals("whatsapp")) {
+                return whatsapp(c, a);
+            }
+            return "Ye kaam abhi nahi aata: " + type;
+        } catch (Exception e) {
+            return "Action error: " + e.getMessage();
+        }
+    }
+
+    private static void start(Context c, Intent i) {
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        c.startActivity(i);
+    }
+
+    private static String alarm(Context c, JSONObject a) {
+        int h = a.optInt("hour", -1);
+        int m = a.optInt("minute", 0);
+        if (h < 0 || h > 23 || m < 0 || m > 59) {
+            return "Alarm ka time samajh nahi aaya";
+        }
+        Intent i = new Intent(AlarmClock.ACTION_SET_ALARM);
+        i.putExtra(AlarmClock.EXTRA_HOUR, h);
+        i.putExtra(AlarmClock.EXTRA_MINUTES, m);
+        i.putExtra(AlarmClock.EXTRA_MESSAGE, a.optString("label", "AVI"));
+        i.putExtra(AlarmClock.EXTRA_SKIP_UI, true);
+        start(c, i);
+        return String.format("Alarm laga diya: %02d:%02d", h, m);
+    }
+
+    private static String timer(Context c, JSONObject a) {
+        int sec = a.optInt("seconds", 0);
+        if (sec < 1 || sec > 86400) {
+            return "Timer ka time samajh nahi aaya";
+        }
+        Intent i = new Intent(AlarmClock.ACTION_SET_TIMER);
+        i.putExtra(AlarmClock.EXTRA_LENGTH, sec);
+        i.putExtra(AlarmClock.EXTRA_MESSAGE, a.optString("label", "AVI"));
+        i.putExtra(AlarmClock.EXTRA_SKIP_UI, true);
+        start(c, i);
+        return "Timer laga diya: " + sec + " second";
+    }
+
+    private static String call(Context c, JSONObject a) {
+        if (c.checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            return "Call ki permission nahi hai. App mein Start dabakar allow karo";
+        }
+        String number = a.optString("number", "").replaceAll("[^0-9+]", "");
+        String name = a.optString("name", "").trim();
+        if (number.isEmpty()) {
+            String found = findNumber(c, name);
+            if (found == null) {
+                return "Contact nahi mila: " + name;
+            }
+            number = found.replaceAll("[^0-9+]", "");
+        }
+        if (number.isEmpty()) {
+            return "Number nahi mila";
+        }
+        start(c, new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + number)));
+        return "Call laga raha hoon: " + (name.isEmpty() ? number : name);
+    }
+
+    private static String findNumber(Context c, String name) {
+        if (name.isEmpty()) {
+            return null;
+        }
+        if (c.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return null;
+        }
+        String q = name.toLowerCase();
+        String best = null;
+        Cursor cur = c.getContentResolver().query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                new String[]{
+                        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                        ContactsContract.CommonDataKinds.Phone.NUMBER},
+                null, null, null);
+        if (cur == null) {
+            return null;
+        }
+        try {
+            while (cur.moveToNext()) {
+                String n = cur.getString(0);
+                String num = cur.getString(1);
+                if (n == null || num == null) {
+                    continue;
+                }
+                String l = n.toLowerCase();
+                if (l.equals(q)) {
+                    return num;
+                }
+                if (best == null && (l.startsWith(q) || l.contains(q))) {
+                    best = num;
+                }
+            }
+        } finally {
+            cur.close();
+        }
+        return best;
+    }
+
+    private static String youtube(Context c, JSONObject a) throws Exception {
+        String q = a.optString("query", "").trim();
+        if (q.isEmpty()) {
+            q = "trending";
+        }
+        String id = a.optString("videoId", "").trim();
+        boolean direct = id.matches("[A-Za-z0-9_-]{11}");
+        Uri u;
+        if (direct) {
+            u = Uri.parse("https://www.youtube.com/watch?v=" + id);
+        } else {
+            u = Uri.parse("https://www.youtube.com/results?search_query=" + URLEncoder.encode(q, "UTF-8"));
+        }
+        Intent i = new Intent(Intent.ACTION_VIEW, u);
+        i.setPackage("com.google.android.youtube");
+        try {
+            start(c, i);
+        } catch (Exception e) {
+            Intent j = new Intent(Intent.ACTION_VIEW, u);
+            start(c, j);
+        }
+        return direct ? "YouTube par chala raha hoon: " + q : "YouTube par dhoondh raha hoon: " + q;
+    }
+
+    private static String openApp(Context c, JSONObject a) {
+        String name = a.optString("name", "").trim().toLowerCase();
+        if (name.isEmpty()) {
+            return "App ka naam samajh nahi aaya";
+        }
+        PackageManager pm = c.getPackageManager();
+        Intent main = new Intent(Intent.ACTION_MAIN);
+        main.addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> apps = pm.queryIntentActivities(main, 0);
+        ResolveInfo best = null;
+        for (ResolveInfo ri : apps) {
+            String label = ri.loadLabel(pm).toString().toLowerCase();
+            if (label.equals(name)) {
+                best = ri;
+                break;
+            }
+            if (best == null && label.length() >= 3 && (label.contains(name) || name.contains(label))) {
+                best = ri;
+            }
+        }
+        if (best == null) {
+            return "App nahi mili: " + name;
+        }
+        Intent li = pm.getLaunchIntentForPackage(best.activityInfo.packageName);
+        if (li == null) {
+            return "App khul nahi sakti: " + name;
+        }
+        final Intent launch = li;
+        schedule(() -> {
+            try {
+                start(c, launch);
+            } catch (Exception e) {
+                report("App khul nahi payi");
+            }
+        }, 2500);
+        return "App khol raha hoon: " + name;
+    }
+
+    // ---------------------------------------------------------------- inside-app actions (Accessibility)
+
+    private static String uiTap(JSONObject a) {
+        final String text = a.optString("text", "").trim();
+        if (text.isEmpty()) {
+            return "Tap ka naam samajh nahi aaya";
+        }
+        if (AviAccess.instance == null) {
+            return needAccess();
+        }
+        schedule(() -> {
+            AviAccess ax = AviAccess.instance;
+            if (ax == null) {
+                report(needAccess());
+                return;
+            }
+            report(ax.tapText(text, false) ? "Tap kiya: " + text : "Button nahi mila: " + text);
+        }, 1000);
+        return "Tap karunga: " + text;
+    }
+
+    private static String uiType(JSONObject a) {
+        final String text = a.optString("text", "");
+        final boolean submit = a.optBoolean("submit", false);
+        if (text.isEmpty()) {
+            return "Likhne ke liye kuch nahi mila";
+        }
+        if (AviAccess.instance == null) {
+            return needAccess();
+        }
+        schedule(() -> {
+            AviAccess ax = AviAccess.instance;
+            if (ax == null) {
+                report(needAccess());
+                return;
+            }
+            report(ax.typeText(text, submit) ? "Likh diya: " + text : "Likhne ki jagah nahi mili");
+        }, 900);
+        return "Likhunga: " + text;
+    }
+
+    private static String uiSwipe(JSONObject a) {
