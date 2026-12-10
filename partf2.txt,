@@ -1,0 +1,324 @@
+                speech.shutdown();
+            } catch (Exception ignored) {
+            }
+            speech = null;
+        }
+    }
+
+    private final org.vosk.android.RecognitionListener wakeListener =
+            new org.vosk.android.RecognitionListener() {
+                @Override
+                public void onPartialResult(String hypothesis) {
+                    check(hypothesis);
+                }
+
+                @Override
+                public void onResult(String hypothesis) {
+                    check(hypothesis);
+                }
+
+                @Override
+                public void onFinalResult(String hypothesis) {
+                }
+
+                @Override
+                public void onError(Exception exception) {
+                    setStatus("Wake error: " + exception.getMessage());
+                }
+
+                @Override
+                public void onTimeout() {
+                }
+
+                private void check(String json) {
+                    if (state != WAKE || json == null) {
+                        return;
+                    }
+                    if (SystemClock.elapsedRealtime() - wakeSince < 1500) {
+                        return;
+                    }
+                    String t = json.toLowerCase();
+                    boolean strong = t.contains("avi") || t.contains("a v i");
+                    boolean weak = t.contains("abhi") || t.contains("ravi");
+                    if (strong || (weak && t.contains("hey"))) {
+                        state = CMD;
+                        main.post(AviService.this::onWake);
+                    }
+                }
+            };
+
+    private void onWake() {
+        if (!running) {
+            return;
+        }
+        stopWake();
+        conversation = true;
+        listenTries = 0;
+        lastReason = "";
+        takeFocus();
+        setStatus("Boliye...");
+        if (tone != null) {
+            try {
+                tone.startTone(ToneGenerator.TONE_PROP_BEEP, 150);
+            } catch (Exception ignored) {
+            }
+        }
+        main.postDelayed(this::startCommand, 450);
+    }
+
+    // ---------------------------------------------------------------- command
+
+    private final Runnable cmdTimeout = new Runnable() {
+        @Override
+        public void run() {
+            if (running && state == CMD) {
+                whyEnded("Timeout: kuch sunai nahi diya");
+                resumeWake(0);
+            }
+        }
+    };
+
+    private void startCommand() {
+        if (!running) {
+            return;
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            setStatus("Google speech recognition nahi mila");
+            resumeWake(3000);
+            return;
+        }
+        try {
+            destroyCmd();
+            cmdRec = SpeechRecognizer.createSpeechRecognizer(this);
+            cmdRec.setRecognitionListener(cmdListener);
+            Intent in = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            in.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            in.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN");
+            in.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+            in.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2500);
+            in.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2500);
+            in.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+            main.removeCallbacks(cmdTimeout);
+            main.postDelayed(cmdTimeout, 15000);
+            cmdRec.startListening(in);
+        } catch (Exception e) {
+            setStatus("Command error: " + e.getMessage());
+            resumeWake(2000);
+        }
+    }
+
+    private void destroyCmd() {
+        if (cmdRec != null) {
+            try {
+                cmdRec.destroy();
+            } catch (Exception ignored) {
+            }
+            cmdRec = null;
+        }
+    }
+
+    private final RecognitionListener cmdListener = new RecognitionListener() {
+        @Override
+        public void onReadyForSpeech(Bundle params) {
+        }
+
+        @Override
+        public void onBeginningOfSpeech() {
+        }
+
+        @Override
+        public void onRmsChanged(float rmsdB) {
+        }
+
+        @Override
+        public void onBufferReceived(byte[] buffer) {
+        }
+
+        @Override
+        public void onEndOfSpeech() {
+        }
+
+        @Override
+        public void onPartialResults(Bundle partialResults) {
+        }
+
+        @Override
+        public void onEvent(int eventType, Bundle params) {
+        }
+
+        @Override
+        public void onError(int error) {
+            if (state != CMD) {
+                return;
+            }
+            main.removeCallbacks(cmdTimeout);
+            boolean quiet = error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                    || error == SpeechRecognizer.ERROR_NO_MATCH;
+            if (conversation && quiet && listenTries < 2 && !mediaActive()) {
+                listenTries++;
+                setStatus("Boliye... (dobara sun raha hoon)");
+                main.postDelayed(() -> {
+                    if (running && state == CMD) {
+                        destroyCmd();
+                        startCommand();
+                    }
+                }, 300);
+                return;
+            }
+            whyEnded("Kuch sunai nahi diya (code " + error + ")");
+            resumeWake(600);
+        }
+
+        @Override
+        public void onResults(Bundle results) {
+            if (state != CMD) {
+                return;
+            }
+            main.removeCallbacks(cmdTimeout);
+            listenTries = 0;
+            ArrayList<String> list = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+            if (list == null || list.isEmpty() || list.get(0).trim().isEmpty()) {
+                resumeWake(300);
+                return;
+            }
+            final String text = list.get(0).trim();
+            if (isEndPhrase(text)) {
+                state = BUSY;
+                conversation = false;
+                speakLocal("Theek hai. Jab zaroorat ho, AVI bolna.");
+                return;
+            }
+            state = BUSY;
+            setStatus("Aapne kaha: " + text);
+            io.execute(() -> ask(text));
+        }
+    };
+
+    // ---------------------------------------------------------------- AVI worker + voice
+
+    private void ask(String text) {
+        String answer;
+        ArrayList<JSONObject> acts = new ArrayList<>();
+        try {
+            String body = new JSONObject().put("query", text).put("chat_id", "app").toString();
+            byte[] r = http("/api/chat", body);
+            JSONObject o = new JSONObject(new String(r, StandardCharsets.UTF_8));
+            answer = o.optString("answer", "");
+            JSONArray arr = o.optJSONArray("actions");
+            if (arr != null) {
+                for (int k = 0; k < arr.length(); k++) {
+                    JSONObject a = arr.optJSONObject(k);
+                    if (a != null) {
+                        acts.add(a);
+                    }
+                }
+            }
+            if (answer.trim().isEmpty()) {
+                throw new Exception("AVI ne khali jawab diya");
+            }
+        } catch (Exception e) {
+            setStatus("Error: " + e.getMessage());
+            resumeWake(2500);
+            return;
+        }
+        pending = acts;
+        setStatus("AVI: " + answer);
+        speakAnswer(answer);
+    }
+
+    private void speakAnswer(final String spoken) {
+        if (System.currentTimeMillis() < skipElevenUntil) {
+            main.post(() -> speakLocal(spoken));
+            return;
+        }
+        try {
+            String sbody = new JSONObject().put("text", spoken).toString();
+            byte[] audio = http("/api/speak", sbody);
+            final File f = new File(getCacheDir(), "reply.mp3");
+            try (FileOutputStream fo = new FileOutputStream(f)) {
+                fo.write(audio);
+            }
+            main.post(() -> play(f));
+        } catch (Exception e) {
+            String msg = String.valueOf(e.getMessage()).toLowerCase();
+            if (msg.contains("quota") || msg.contains("credit") || msg.contains("402") || msg.contains("429")) {
+                skipElevenUntil = System.currentTimeMillis() + 10 * 60 * 1000;
+            }
+            main.post(() -> speakLocal(spoken));
+        }
+    }
+
+    // ---------------------------------------------------------------- announcements (AVI bolta hai khud)
+
+    static void postAnnouncement(final String text) {
+        final AviService svc = instance;
+        if (svc != null && running) {
+            svc.main.post(() -> svc.announce(text));
+        }
+    }
+
+    private void announce(String text) {
+        if (!running || text == null || text.trim().isEmpty()) {
+            return;
+        }
+        if (announceQ.size() < 5) {
+            announceQ.add(text);
+        }
+        tryAnnounce();
+    }
+
+    private void tryAnnounce() {
+        if (!running || announceQ.isEmpty() || state != WAKE) {
+            return;
+        }
+        String t = announceQ.remove(0);
+        conversation = false;
+        state = BUSY;
+        stopWake();
+        speakLocal(t);
+    }
+
+    private void reg(BroadcastReceiver r, IntentFilter f) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(r, f, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(r, f);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private final BroadcastReceiver batteryReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context ctx, Intent i) {
+            int level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+            int st = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+            if (level < 0 || scale <= 0) {
+                return;
+            }
+            int pct = level * 100 / scale;
+            boolean charging = st == BatteryManager.BATTERY_STATUS_CHARGING
+                    || st == BatteryManager.BATTERY_STATUS_FULL;
+            if (charging) {
+                lastLowBucket = 100;
+                return;
+            }
+            int bucket = pct <= 5 ? 5 : (pct <= 10 ? 10 : (pct <= 20 ? 20 : 100));
+            if (bucket < lastLowBucket) {
+                lastLowBucket = bucket;
+                if (bucket <= 20) {
+                    announce("Battery sirf " + pct + " percent bachi hai. Charger laga do.");
+                }
+            }
+        }
+    };
+
+    private final BroadcastReceiver phoneReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context ctx, Intent i) {
+            String st = i.getStringExtra(TelephonyManager.EXTRA_STATE);
+            if (st == null) {
+                return;
+            }
