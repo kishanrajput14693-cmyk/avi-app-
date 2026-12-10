@@ -1,0 +1,129 @@
+            if (audioManager != null && focusReq != null) {
+                audioManager.abandonAudioFocusRequest(focusReq);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean isEndPhrase(String text) {
+        String t = " " + text.toLowerCase() + " ";
+        String[] words = {" bas ", "bas karo", "bas kar", "ruk jao", "chup", "stop", "bye", "thank you", "thanks",
+                "dhanyavad", "shukriya", "बस", "रुक", "चुप", "धन्यवाद", "शुक्रिया"};
+        for (String w : words) {
+            if (t.contains(w)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void addOverlay() {
+        try {
+            if (overlay != null || !Settings.canDrawOverlays(this)) {
+                return;
+            }
+            WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            View v = new View(this);
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    1, 1,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            wm.addView(v, lp);
+            overlay = v;
+        } catch (Exception e) {
+            overlay = null;
+        }
+    }
+
+    private void removeOverlay() {
+        if (overlay != null) {
+            try {
+                ((WindowManager) getSystemService(WINDOW_SERVICE)).removeView(overlay);
+            } catch (Exception ignored) {
+            }
+            overlay = null;
+        }
+    }
+
+    private byte[] http(String path, String body) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url + path).openConnection();
+        c.setRequestMethod("POST");
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(60000);
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json");
+        c.setRequestProperty("Authorization", "Bearer " + token);
+        c.setRequestProperty("User-Agent", "AVI-App/1.0");
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(body.getBytes(StandardCharsets.UTF_8));
+        }
+        int code = c.getResponseCode();
+        InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        if (is != null) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                bo.write(buf, 0, n);
+            }
+            is.close();
+        }
+        if (code >= 400) {
+            throw new Exception("Server " + code + ": " + new String(bo.toByteArray(), StandardCharsets.UTF_8));
+        }
+        return bo.toByteArray();
+    }
+
+    private void play(File f) {
+        if (!running) {
+            return;
+        }
+        releasePlayer();
+        try {
+            player = new MediaPlayer();
+            player.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build());
+            player.setDataSource(f.getAbsolutePath());
+            player.setOnCompletionListener(mp -> {
+                releasePlayer();
+                finishPlayback(300);
+            });
+            player.setOnErrorListener((mp, what, extra) -> {
+                releasePlayer();
+                finishPlayback(300);
+                return true;
+            });
+            player.prepare();
+            player.start();
+        } catch (Exception e) {
+            releasePlayer();
+            setStatus("Play error: " + e.getMessage());
+            finishPlayback(1000);
+        }
+    }
+
+    private void releasePlayer() {
+        if (player != null) {
+            try {
+                player.release();
+            } catch (Exception ignored) {
+            }
+            player = null;
+        }
+    }
+
+    private void resumeWake(long delay) {
+        main.postDelayed(() -> {
+            if (!running) {
+                return;
+            }
+            destroyCmd();
+            startWake();
+        }, delay);
+    }
+}
