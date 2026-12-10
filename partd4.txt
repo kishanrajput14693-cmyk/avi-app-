@@ -1,0 +1,70 @@
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            launch();
+        } else {
+            toast("Mic permission ke bina AVI nahi sun sakta");
+        }
+    }
+
+    private void launch() {
+        stopService(new Intent(this, AviService.class));
+        startForegroundService(new Intent(this, AviService.class));
+        refresh();
+    }
+
+    private void openBattery() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                toast("Battery pehle se Unrestricted hai");
+            } else {
+                Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+            }
+        } catch (Exception e) {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        }
+    }
+
+    private boolean notifEnabled() {
+        try {
+            String flat = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+            return flat != null && flat.contains(getPackageName());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void openNotifAccess() {
+        toast("Agar AVI grey ho ya block bole: Settings > Apps > AVI > teen dot > Allow restricted settings, phir yahan wapas aao");
+        startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+    }
+
+    private void openAccessibility() {
+        toast("Installed apps/Downloaded apps mein AVI dhoondho aur On karo. Block ho toh: Settings > Apps > AVI > teen dot > Allow restricted settings");
+        startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+    }
+
+    private void briefNow() {
+        getSharedPreferences("avi", MODE_PRIVATE)
+                .edit()
+                .putString("city", cityInput.getText().toString().trim())
+                .apply();
+        if (!AviService.running) {
+            toast("Pehle Start AVI dabao");
+            return;
+        }
+        Intent i = new Intent(this, AviService.class);
+        i.putExtra("brief_now", true);
+        startForegroundService(i);
+    }
+
+    private void openOverlay() {
+        if (Settings.canDrawOverlays(this)) {
+            toast("Overlay pehle se allow hai. Ab Stop aur Start dabao");
+        } else {
+            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
+        }
+    }
+}
