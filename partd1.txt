@@ -1,0 +1,299 @@
+=== app/src/main/AndroidManifest.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@android:drawable/sym_def_app_icon"
+        android:label="AVI"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".AviNotifListener"
+            android:exported="true"
+            android:label="AVI"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".AviAccess"
+            android:exported="true"
+            android:label="AVI"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_config" />
+        </service>
+
+        <service
+            android:name=".AviService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+    </application>
+</manifest>
+=== app/src/main/res/values/strings.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="access_desc">AVI ko apps ke andar tap, swipe aur type karne deta hai (jaise WhatsApp message bhejna, agla reel).</string>
+</resources>
+=== app/src/main/res/xml/accessibility_config.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagIncludeNotImportantViews"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/access_desc"
+    android:notificationTimeout="100" />
+=== app/src/main/java/com/avi/assistant/AviAccess.java ===
+package com.avi.assistant;
+
+import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
+import android.content.Intent;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.DisplayMetrics;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+
+import java.util.ArrayDeque;
+
+public class AviAccess extends AccessibilityService {
+
+    static volatile AviAccess instance;
+    private final Handler h = new Handler(Looper.getMainLooper());
+
+    @Override
+    protected void onServiceConnected() {
+        super.onServiceConnected();
+        instance = this;
+    }
+
+    @Override
+    public boolean onUnbind(Intent intent) {
+        instance = null;
+        return super.onUnbind(intent);
+    }
+
+    @Override
+    public void onDestroy() {
+        instance = null;
+        super.onDestroy();
+    }
+
+    @Override
+    public void onAccessibilityEvent(AccessibilityEvent event) {
+    }
+
+    @Override
+    public void onInterrupt() {
+    }
+
+    // ---------------------------------------------------------------- taps
+
+    boolean tapText(String labels, boolean exactOnly) {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) {
+            return false;
+        }
+        String[] options = labels.toLowerCase().split("\\|");
+        AccessibilityNodeInfo found = null;
+        for (String o : options) {
+            String q = o.trim();
+            if (q.isEmpty()) {
+                continue;
+            }
+            found = find(root, q, exactOnly);
+            if (found != null) {
+                break;
+            }
+        }
+        if (found == null) {
+            return false;
+        }
+        AccessibilityNodeInfo n = found;
+        while (n != null && !n.isClickable()) {
+            n = n.getParent();
+        }
+        if (n != null && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true;
+        }
+        Rect r = new Rect();
+        found.getBoundsInScreen(r);
+        return tap(r.centerX(), r.centerY());
+    }
+
+    private AccessibilityNodeInfo find(AccessibilityNodeInfo root, String q, boolean exactOnly) {
+        AccessibilityNodeInfo best = null;
+        ArrayDeque<AccessibilityNodeInfo> stack = new ArrayDeque<>();
+        stack.push(root);
+        int count = 0;
+        while (!stack.isEmpty() && count < 3000) {
+            count++;
+            AccessibilityNodeInfo n = stack.pop();
+            if (n == null) {
+                continue;
+            }
+            CharSequence t = n.getText();
+            CharSequence d = n.getContentDescription();
+            String[] vals = {
+                    t == null ? "" : t.toString().toLowerCase().trim(),
+                    d == null ? "" : d.toString().toLowerCase().trim()
+            };
+            for (String v : vals) {
+                if (v.isEmpty()) {
+                    continue;
+                }
+                if (v.equals(q)) {
+                    return n;
+                }
+                if (!exactOnly && best == null && v.contains(q)) {
+                    best = n;
+                }
+            }
+            for (int i = n.getChildCount() - 1; i >= 0; i--) {
+                AccessibilityNodeInfo c = n.getChild(i);
+                if (c != null) {
+                    stack.push(c);
+                }
+            }
+        }
+        return best;
+    }
+
+    void retryTap(final String labels, final boolean exactOnly, final int tries, final long interval) {
+        h.postDelayed(() -> {
+            boolean ok = tapText(labels, exactOnly);
+            if (!ok && tries > 1) {
+                retryTap(labels, exactOnly, tries - 1, interval);
+            } else {
+                AviService.statusText = ok ? "Tap ho gaya: " + labels : "Button nahi mila: " + labels;
+            }
+        }, interval);
+    }
+
+    boolean tap(float x, float y) {
+        Path p = new Path();
+        p.moveTo(x, y);
+        GestureDescription.StrokeDescription s = new GestureDescription.StrokeDescription(p, 0, 60);
+        return dispatchGesture(new GestureDescription.Builder().addStroke(s).build(), null, null);
+    }
+
+    boolean doubleTapCenter() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        Path p = new Path();
+        p.moveTo(dm.widthPixels / 2f, dm.heightPixels / 2f);
+        GestureDescription.Builder b = new GestureDescription.Builder();
+        b.addStroke(new GestureDescription.StrokeDescription(p, 0, 50));
+        b.addStroke(new GestureDescription.StrokeDescription(p, 140, 50));
+        return dispatchGesture(b.build(), null, null);
+    }
+
+    boolean swipe(String dir) {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        float w = dm.widthPixels;
+        float hg = dm.heightPixels;
+        float x1 = w / 2f;
+        float x2 = w / 2f;
+        float y1 = hg / 2f;
+        float y2 = hg / 2f;
+        if ("up".equals(dir)) {
+            y1 = hg * 0.75f;
+            y2 = hg * 0.25f;
+        } else if ("down".equals(dir)) {
+            y1 = hg * 0.25f;
+            y2 = hg * 0.75f;
+        } else if ("left".equals(dir)) {
+            x1 = w * 0.8f;
+            x2 = w * 0.2f;
+        } else if ("right".equals(dir)) {
+            x1 = w * 0.2f;
+            x2 = w * 0.8f;
+        } else {
+            return false;
+        }
+        Path p = new Path();
+        p.moveTo(x1, y1);
+        p.lineTo(x2, y2);
+        GestureDescription.StrokeDescription s = new GestureDescription.StrokeDescription(p, 0, 280);
+        return dispatchGesture(new GestureDescription.Builder().addStroke(s).build(), null, null);
+    }
+
+    // ---------------------------------------------------------------- typing
+
+    boolean typeText(String text, boolean submit) {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) {
+            return false;
+        }
+        AccessibilityNodeInfo target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+        if (target == null) {
+            target = firstEditable(root);
+        }
+        if (target == null) {
+            return false;
+        }
+        Bundle b = new Bundle();
+        b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+        boolean ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
+        if (ok && submit && Build.VERSION.SDK_INT >= 30) {
+            target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+        }
+        return ok;
+    }
+
+    private AccessibilityNodeInfo firstEditable(AccessibilityNodeInfo root) {
+        ArrayDeque<AccessibilityNodeInfo> stack = new ArrayDeque<>();
+        stack.push(root);
+        int count = 0;
+        while (!stack.isEmpty() && count < 3000) {
+            count++;
+            AccessibilityNodeInfo n = stack.pop();
+            if (n == null) {
+                continue;
+            }
