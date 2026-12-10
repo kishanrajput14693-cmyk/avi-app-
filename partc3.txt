@@ -1,0 +1,338 @@
+                deleteRecursive(dir);
+                dir.mkdirs();
+                unzipModel(dir);
+                done.createNewFile();
+            }
+            model = new Model(dir.getAbsolutePath());
+            wakeRec = new Recognizer(model, 16000.0f, GRAMMAR);
+            main.post(this::startWake);
+        } catch (Exception e) {
+            setStatus("Model error: " + e.getMessage());
+        }
+    }
+
+    private void deleteRecursive(File f) {
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File k : kids) {
+                    deleteRecursive(k);
+                }
+            }
+        }
+        f.delete();
+    }
+
+    private void unzipModel(File dir) throws Exception {
+        try (ZipInputStream zin = new ZipInputStream(getAssets().open("model.zip"))) {
+            ZipEntry e;
+            byte[] buf = new byte[16384];
+            while ((e = zin.getNextEntry()) != null) {
+                String name = e.getName();
+                int slash = name.indexOf('/');
+                if (slash < 0) {
+                    continue;
+                }
+                String rel = name.substring(slash + 1);
+                if (rel.isEmpty()) {
+                    continue;
+                }
+                File out = new File(dir, rel);
+                if (e.isDirectory()) {
+                    out.mkdirs();
+                    continue;
+                }
+                File parent = out.getParentFile();
+                if (parent != null) {
+                    parent.mkdirs();
+                }
+                try (FileOutputStream fo = new FileOutputStream(out)) {
+                    int n;
+                    while ((n = zin.read(buf)) > 0) {
+                        fo.write(buf, 0, n);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- wake word
+
+    private void startWake() {
+        if (!running || wakeRec == null) {
+            return;
+        }
+        conversation = false;
+        dropFocus();
+        stopWake();
+        try {
+            try {
+                wakeRec.reset();
+            } catch (Exception ignored) {
+            }
+            speech = new SpeechService(wakeRec, 16000.0f);
+            state = WAKE;
+            wakeSince = SystemClock.elapsedRealtime();
+            speech.startListening(wakeListener);
+            setStatus("Sun raha hoon. 'Hey AVI' bolo");
+            if (!announceQ.isEmpty()) {
+                main.postDelayed(this::tryAnnounce, 1200);
+            }
+        } catch (Exception e) {
+            setStatus("Mic error: " + e.getMessage());
+            main.postDelayed(this::startWake, 3000);
+        }
+    }
+
+    private void stopWake() {
+        if (speech != null) {
+            try {
+                speech.stop();
+                speech.shutdown();
+            } catch (Exception ignored) {
+            }
+            speech = null;
+        }
+    }
+
+    private final org.vosk.android.RecognitionListener wakeListener =
+            new org.vosk.android.RecognitionListener() {
+                @Override
+                public void onPartialResult(String hypothesis) {
+                    check(hypothesis);
+                }
+
+                @Override
+                public void onResult(String hypothesis) {
+                    check(hypothesis);
+                }
+
+                @Override
+                public void onFinalResult(String hypothesis) {
+                }
+
+                @Override
+                public void onError(Exception exception) {
+                    setStatus("Wake error: " + exception.getMessage());
+                }
+
+                @Override
+                public void onTimeout() {
+                }
+
+                private void check(String json) {
+                    if (state != WAKE || json == null) {
+                        return;
+                    }
+                    if (SystemClock.elapsedRealtime() - wakeSince < 1500) {
+                        return;
+                    }
+                    String t = json.toLowerCase();
+                    if (mediaActive() && !t.contains("hey")) {
+                        return;
+                    }
+                    if (t.contains("avi") || t.contains("abhi") || t.contains("ravi")) {
+                        state = CMD;
+                        main.post(AviService.this::onWake);
+                    }
+                }
+            };
+
+    private void onWake() {
+        if (!running) {
+            return;
+        }
+        stopWake();
+        conversation = true;
+        takeFocus();
+        setStatus("Boliye...");
+        if (tone != null) {
+            try {
+                tone.startTone(ToneGenerator.TONE_PROP_BEEP, 150);
+            } catch (Exception ignored) {
+            }
+        }
+        main.postDelayed(this::startCommand, 450);
+    }
+
+    // ---------------------------------------------------------------- command
+
+    private final Runnable cmdTimeout = new Runnable() {
+        @Override
+        public void run() {
+            if (running && state == CMD) {
+                conversation = false;
+                setStatus("Kuch sunai nahi diya");
+                resumeWake(0);
+            }
+        }
+    };
+
+    private void startCommand() {
+        if (!running) {
+            return;
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            setStatus("Google speech recognition nahi mila");
+            resumeWake(3000);
+            return;
+        }
+        try {
+            destroyCmd();
+            cmdRec = SpeechRecognizer.createSpeechRecognizer(this);
+            cmdRec.setRecognitionListener(cmdListener);
+            Intent in = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            in.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            in.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN");
+            in.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+            in.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+            main.removeCallbacks(cmdTimeout);
+            main.postDelayed(cmdTimeout, 15000);
+            cmdRec.startListening(in);
+        } catch (Exception e) {
+            setStatus("Command error: " + e.getMessage());
+            resumeWake(2000);
+        }
+    }
+
+    private void destroyCmd() {
+        if (cmdRec != null) {
+            try {
+                cmdRec.destroy();
+            } catch (Exception ignored) {
+            }
+            cmdRec = null;
+        }
+    }
+
+    private final RecognitionListener cmdListener = new RecognitionListener() {
+        @Override
+        public void onReadyForSpeech(Bundle params) {
+        }
+
+        @Override
+        public void onBeginningOfSpeech() {
+        }
+
+        @Override
+        public void onRmsChanged(float rmsdB) {
+        }
+
+        @Override
+        public void onBufferReceived(byte[] buffer) {
+        }
+
+        @Override
+        public void onEndOfSpeech() {
+        }
+
+        @Override
+        public void onPartialResults(Bundle partialResults) {
+        }
+
+        @Override
+        public void onEvent(int eventType, Bundle params) {
+        }
+
+        @Override
+        public void onError(int error) {
+            if (state != CMD) {
+                return;
+            }
+            main.removeCallbacks(cmdTimeout);
+            conversation = false;
+            setStatus("Kuch sunai nahi diya (code " + error + ")");
+            resumeWake(600);
+        }
+
+        @Override
+        public void onResults(Bundle results) {
+            if (state != CMD) {
+                return;
+            }
+            main.removeCallbacks(cmdTimeout);
+            ArrayList<String> list = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+            if (list == null || list.isEmpty() || list.get(0).trim().isEmpty()) {
+                resumeWake(300);
+                return;
+            }
+            final String text = list.get(0).trim();
+            if (isEndPhrase(text)) {
+                state = BUSY;
+                conversation = false;
+                speakLocal("Theek hai. Jab zaroorat ho, Hey AVI bolna.");
+                return;
+            }
+            state = BUSY;
+            setStatus("Aapne kaha: " + text);
+            io.execute(() -> ask(text));
+        }
+    };
+
+    // ---------------------------------------------------------------- AVI worker + voice
+
+    private void ask(String text) {
+        String answer;
+        ArrayList<JSONObject> acts = new ArrayList<>();
+        try {
+            String body = new JSONObject().put("query", text).put("chat_id", "app").toString();
+            byte[] r = http("/api/chat", body);
+            JSONObject o = new JSONObject(new String(r, StandardCharsets.UTF_8));
+            answer = o.optString("answer", "");
+            JSONArray arr = o.optJSONArray("actions");
+            if (arr != null) {
+                for (int k = 0; k < arr.length(); k++) {
+                    JSONObject a = arr.optJSONObject(k);
+                    if (a != null) {
+                        acts.add(a);
+                    }
+                }
+            }
+            if (answer.trim().isEmpty()) {
+                throw new Exception("AVI ne khali jawab diya");
+            }
+        } catch (Exception e) {
+            setStatus("Error: " + e.getMessage());
+            resumeWake(2500);
+            return;
+        }
+        pending = acts;
+        setStatus("AVI: " + answer);
+        speakAnswer(answer);
+    }
+
+    private void speakAnswer(final String spoken) {
+        if (System.currentTimeMillis() < skipElevenUntil) {
+            main.post(() -> speakLocal(spoken));
+            return;
+        }
+        try {
+            String sbody = new JSONObject().put("text", spoken).toString();
+            byte[] audio = http("/api/speak", sbody);
+            final File f = new File(getCacheDir(), "reply.mp3");
+            try (FileOutputStream fo = new FileOutputStream(f)) {
+                fo.write(audio);
+            }
+            main.post(() -> play(f));
+        } catch (Exception e) {
+            String msg = String.valueOf(e.getMessage()).toLowerCase();
+            if (msg.contains("quota") || msg.contains("credit") || msg.contains("402") || msg.contains("429")) {
+                skipElevenUntil = System.currentTimeMillis() + 10 * 60 * 1000;
+            }
+            main.post(() -> speakLocal(spoken));
+        }
+    }
+
+    // ---------------------------------------------------------------- announcements (AVI bolta hai khud)
+
+    static void postAnnouncement(final String text) {
+        final AviService svc = instance;
+        if (svc != null && running) {
+            svc.main.post(() -> svc.announce(text));
+        }
+    }
+
+    private void announce(String text) {
+        if (!running || text == null || text.trim().isEmpty()) {
+            return;
+        }
