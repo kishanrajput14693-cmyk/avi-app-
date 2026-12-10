@@ -1,0 +1,311 @@
+        final String dir = a.optString("direction", "");
+        if (AviAccess.instance == null) {
+            return needAccess();
+        }
+        schedule(() -> {
+            AviAccess ax = AviAccess.instance;
+            if (ax == null) {
+                report(needAccess());
+                return;
+            }
+            report(ax.swipe(dir) ? "Swipe: " + dir : "Swipe nahi hua");
+        }, 600);
+        return "Swipe karunga: " + dir;
+    }
+
+    private static String uiSystem(JSONObject a) {
+        final String name = a.optString("name", "");
+        if (AviAccess.instance == null) {
+            return needAccess();
+        }
+        schedule(() -> {
+            AviAccess ax = AviAccess.instance;
+            if (ax == null) {
+                report(needAccess());
+                return;
+            }
+            report(ax.system(name) ? "Ho gaya: " + name : "Ye nahi ho paya: " + name);
+        }, 800);
+        return "Karunga: " + name;
+    }
+
+    private static String uiLike() {
+        if (AviAccess.instance == null) {
+            return needAccess();
+        }
+        schedule(() -> {
+            AviAccess ax = AviAccess.instance;
+            if (ax == null) {
+                report(needAccess());
+                return;
+            }
+            report(ax.doubleTapCenter() ? "Like kiya" : "Like nahi hua");
+        }, 600);
+        return "Like karunga";
+    }
+
+    private static String uiWait(JSONObject a) {
+        int ms = a.optInt("ms", 1000);
+        if (ms < 200) {
+            ms = 200;
+        }
+        if (ms > 5000) {
+            ms = 5000;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (nextAt < now) {
+            nextAt = now;
+        }
+        nextAt += ms;
+        return "Ruk raha hoon " + ms + " ms";
+    }
+
+    private static String whatsapp(final Context c, JSONObject a) throws Exception {
+        final String text = a.optString("text", "").trim();
+        if (text.isEmpty()) {
+            return "Message likha nahi mila";
+        }
+        String number = a.optString("number", "").replaceAll("[^0-9]", "");
+        String name = a.optString("name", "").trim();
+        if (number.isEmpty()) {
+            String found = findNumber(c, name);
+            if (found == null) {
+                return "Contact nahi mila: " + name;
+            }
+            number = found.replaceAll("[^0-9]", "");
+        }
+        if (number.length() == 11 && number.startsWith("0")) {
+            number = number.substring(1);
+        }
+        if (number.length() == 10) {
+            number = "91" + number;
+        }
+        if (number.length() < 8) {
+            return "Number sahi nahi hai";
+        }
+        final Uri u = Uri.parse("https://wa.me/" + number + "?text=" + URLEncoder.encode(text, "UTF-8"));
+        final boolean access = AviAccess.instance != null;
+        schedule(() -> {
+            Intent i = new Intent(Intent.ACTION_VIEW, u);
+            i.setPackage("com.whatsapp");
+            try {
+                start(c, i);
+            } catch (Exception e) {
+                try {
+                    Intent j = new Intent(Intent.ACTION_VIEW, u);
+                    j.setPackage("com.whatsapp.w4b");
+                    start(c, j);
+                } catch (Exception e2) {
+                    try {
+                        start(c, new Intent(Intent.ACTION_VIEW, u));
+                    } catch (Exception e3) {
+                        report("WhatsApp khul nahi paya");
+                        return;
+                    }
+                }
+            }
+            AviAccess ax = AviAccess.instance;
+            if (ax != null) {
+                ax.retryTap("send|भेजें|भेजे", true, 6, 1800);
+                report("WhatsApp khul gaya, Send dabane ki koshish kar raha hoon");
+            } else {
+                report("WhatsApp khul gaya. Accessibility allow karo tab Send khud dabega");
+            }
+        }, 3500);
+        return access ? "WhatsApp message bhej raha hoon" : "WhatsApp message taiyaar (Send khud dabana padega)";
+    }
+}
+=== app/src/main/java/com/avi/assistant/MainActivity.java ===
+package com.avi.assistant;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.text.InputType;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.ArrayList;
+
+public class MainActivity extends Activity {
+
+    private EditText urlInput;
+    private EditText tokenInput;
+    private EditText cityInput;
+    private TextView status;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean resumed = false;
+
+    private final Runnable tick = new Runnable() {
+        @Override
+        public void run() {
+            refresh();
+            if (resumed) {
+                handler.postDelayed(this, 1000);
+            }
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        SharedPreferences sp = getSharedPreferences("avi", MODE_PRIVATE);
+        float density = getResources().getDisplayMetrics().density;
+        int pad = (int) (20 * density);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(pad, pad, pad, pad);
+
+        TextView title = new TextView(this);
+        title.setText("AVI");
+        title.setTextSize(30);
+        root.addView(title);
+
+        status = new TextView(this);
+        status.setTextSize(16);
+        status.setPadding(0, pad / 2, 0, pad / 2);
+        root.addView(status);
+
+        urlInput = new EditText(this);
+        urlInput.setHint("Worker URL (https://....workers.dev)");
+        urlInput.setSingleLine(true);
+        urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        urlInput.setText(sp.getString("url", ""));
+        root.addView(urlInput);
+
+        tokenInput = new EditText(this);
+        tokenInput.setHint("App token (AVI_APP_TOKEN)");
+        tokenInput.setSingleLine(true);
+        tokenInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        tokenInput.setText(sp.getString("token", ""));
+        root.addView(tokenInput);
+
+        cityInput = new EditText(this);
+        cityInput.setHint("Aapka sheher (mausam ke liye), jaise Mumbai");
+        cityInput.setSingleLine(true);
+        cityInput.setText(sp.getString("city", ""));
+        root.addView(cityInput);
+
+        Button start = new Button(this);
+        start.setText("Start AVI");
+        start.setOnClickListener(v -> startAvi());
+        root.addView(start);
+
+        Button stop = new Button(this);
+        stop.setText("Stop AVI");
+        stop.setOnClickListener(v -> {
+            stopService(new Intent(MainActivity.this, AviService.class));
+            refresh();
+        });
+        root.addView(stop);
+
+        Button battery = new Button(this);
+        battery.setText("Battery: Unrestricted karo");
+        battery.setOnClickListener(v -> openBattery());
+        root.addView(battery);
+
+        Button overlay = new Button(this);
+        overlay.setText("Display over other apps: Allow karo");
+        overlay.setOnClickListener(v -> openOverlay());
+        root.addView(overlay);
+
+        Button notif = new Button(this);
+        notif.setText("Notification access: Allow karo (messages sunne ke liye)");
+        notif.setOnClickListener(v -> openNotifAccess());
+        root.addView(notif);
+
+        Button access = new Button(this);
+        access.setText("Accessibility allow karo (apps ke andar kaam ke liye)");
+        access.setOnClickListener(v -> openAccessibility());
+        root.addView(access);
+
+        Button brief = new Button(this);
+        brief.setText("Briefing abhi sunao (test)");
+        brief.setOnClickListener(v -> briefNow());
+        root.addView(brief);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(root);
+        setContentView(scroll);
+        refresh();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        resumed = true;
+        handler.post(tick);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        resumed = false;
+        handler.removeCallbacks(tick);
+    }
+
+    private void refresh() {
+        String s = AviService.running ? "Service: chal rahi hai" : "Service: band";
+        String o = Settings.canDrawOverlays(this) ? "Overlay: allow hai" : "Overlay: allow nahi hai";
+        String n = notifEnabled() ? "Messages sunna: allow hai" : "Messages sunna: allow nahi hai";
+        String ax = AviAccess.instance != null ? "Accessibility: on hai" : "Accessibility: off hai";
+        status.setText(s + "\n" + o + "\n" + n + "\n" + ax + "\n" + AviService.statusText);
+    }
+
+    private void toast(String m) {
+        Toast.makeText(this, m, Toast.LENGTH_LONG).show();
+    }
+
+    private void addIfMissing(ArrayList<String> list, String perm) {
+        if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
+            list.add(perm);
+        }
+    }
+
+    private void startAvi() {
+        String url = urlInput.getText().toString().trim();
+        String token = tokenInput.getText().toString().trim();
+        if (!url.startsWith("https://") || token.length() < 16) {
+            toast("Worker URL (https:// se shuru) aur kam se kam 16 akshar ka token daalo");
+            return;
+        }
+        getSharedPreferences("avi", MODE_PRIVATE)
+                .edit()
+                .putString("url", url)
+                .putString("token", token)
+                .putString("city", cityInput.getText().toString().trim())
+                .apply();
+
+        ArrayList<String> need = new ArrayList<>();
+        addIfMissing(need, Manifest.permission.RECORD_AUDIO);
+        if (Build.VERSION.SDK_INT >= 33) {
+            addIfMissing(need, Manifest.permission.POST_NOTIFICATIONS);
+        }
+        addIfMissing(need, Manifest.permission.CALL_PHONE);
+        addIfMissing(need, Manifest.permission.READ_CONTACTS);
+        addIfMissing(need, Manifest.permission.READ_PHONE_STATE);
+        addIfMissing(need, Manifest.permission.READ_CALL_LOG);
+        if (!need.isEmpty()) {
+            requestPermissions(need.toArray(new String[0]), 1);
+            return;
+        }
+        launch();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(code, perms, results);
