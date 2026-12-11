@@ -1,0 +1,306 @@
+
+    private void briefingTask() {
+        String city = getSharedPreferences("avi", MODE_PRIVATE).getString("city", "").trim();
+        String q = "Subah ki briefing do, bolne ke liye bahut chhoti (70 shabd se kam): pehle Good morning, "
+                + "phir aaj ki tareekh aur din, "
+                + (city.isEmpty() ? "" : city + " ka aaj ka mausam, ")
+                + "aur India ki aaj ki 3 sabse badi khabrein.";
+        String answer;
+        try {
+            String body = new JSONObject().put("query", q).put("chat_id", "brief").toString();
+            byte[] r = http("/api/chat", body);
+            answer = new JSONObject(new String(r, StandardCharsets.UTF_8)).optString("answer", "");
+            if (answer.trim().isEmpty()) {
+                throw new Exception("khali jawab");
+            }
+        } catch (Exception e) {
+            setStatus("Briefing error: " + e.getMessage());
+            main.post(() -> speakLocal("Good morning. Abhi briefing nahi mil paayi."));
+            return;
+        }
+        pending = new ArrayList<>();
+        conversation = true;
+        setStatus("AVI: " + answer);
+        speakAnswer(answer);
+    }
+
+    // ---------------------------------------------------------------- phone voice (backup)
+
+    private void initLocalTts() {
+        try {
+            localTts = new TextToSpeech(this, status -> {
+                if (status == TextToSpeech.SUCCESS) {
+                    localTtsReady = true;
+                }
+            });
+        } catch (Exception e) {
+            localTts = null;
+        }
+    }
+
+    private void speakLocal(String text) {
+        if (!running) {
+            return;
+        }
+        if (localTts == null || !localTtsReady) {
+            setStatus("Phone ki awaaz taiyaar nahi hai");
+            finishPlayback(1000);
+            return;
+        }
+        try {
+            boolean deva = false;
+            for (int k = 0; k < text.length(); k++) {
+                char ch = text.charAt(k);
+                if (ch >= '\u0900' && ch <= '\u097F') {
+                    deva = true;
+                    break;
+                }
+            }
+            Locale loc = deva ? new Locale("hi", "IN") : new Locale("en", "IN");
+            int r = localTts.setLanguage(loc);
+            if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+                localTts.setLanguage(Locale.getDefault());
+            }
+            localTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                @Override
+                public void onStart(String utteranceId) {
+                }
+
+                @Override
+                public void onDone(String utteranceId) {
+                    main.post(() -> finishPlayback(300));
+                }
+
+                @Override
+                public void onError(String utteranceId) {
+                    main.post(() -> finishPlayback(300));
+                }
+            });
+            setStatus("AVI (phone ki awaaz): " + text);
+            localTts.speak(text, TextToSpeech.QUEUE_FLUSH, new Bundle(), "avi_local");
+        } catch (Exception e) {
+            setStatus("Voice error: " + e.getMessage());
+            finishPlayback(1000);
+        }
+    }
+
+    private long runPending() {
+        ArrayList<JSONObject> list = pending;
+        pending = new ArrayList<>();
+        long extra = 0;
+        for (JSONObject a : list) {
+            String res = Actions.run(this, a);
+            setStatus(res);
+            String ty = a.optString("type");
+            if ("call".equals(ty)) {
+                extra = 8000;
+            }
+            if ("call".equals(ty) || "youtube".equals(ty) || "open_app".equals(ty)) {
+                conversation = false;
+            }
+        }
+        return extra;
+    }
+
+    private void finishPlayback(long delay) {
+        long extra = runPending();
+        if (conversation && extra == 0) {
+            followUp(delay);
+        } else {
+            lastReason = "Is baar agla sawal nahi (kaam ke baad conversation band)";
+            resumeWake(delay + extra);
+        }
+    }
+
+    private void followUp(long delay) {
+        followTries = 0;
+        main.postDelayed(this::followStep, delay + 300);
+    }
+
+    private void followStep() {
+        if (!running) {
+            return;
+        }
+        if (mediaActive() && followTries < 8) {
+            followTries++;
+            main.postDelayed(this::followStep, 300);
+            return;
+        }
+        if (mediaActive()) {
+            whyEnded("Agla sawal nahi: koi aur audio chal raha hai");
+            resumeWake(0);
+            return;
+        }
+        destroyCmd();
+        state = CMD;
+        listenTries = 0;
+        firstListen = false;
+        setStatus("Boliye... (agla sawal, AVI bolne ki zaroorat nahi)");
+        startCommand();
+    }
+
+    private void whyEnded(String reason) {
+        lastReason = reason;
+        conversation = false;
+        setStatus(reason);
+    }
+
+    private boolean mediaActive() {
+        try {
+            return audioManager != null && audioManager.isMusicActive();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void takeFocus() {
+        try {
+            if (audioManager == null) {
+                return;
+            }
+            if (focusReq == null) {
+                focusReq = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build())
+                        .setOnAudioFocusChangeListener(change -> {
+                        })
+                        .build();
+            }
+            audioManager.requestAudioFocus(focusReq);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void dropFocus() {
+        try {
+            if (audioManager != null && focusReq != null) {
+                audioManager.abandonAudioFocusRequest(focusReq);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean isEndPhrase(String text) {
+        String t = " " + text.toLowerCase() + " ";
+        String[] words = {" bas ", "bas karo", "bas kar", "ruk jao", "chup", "stop", "bye", "thank you", "thanks",
+                "dhanyavad", "shukriya", "बस", "रुक", "चुप", "धन्यवाद", "शुक्रिया"};
+        for (String w : words) {
+            if (t.contains(w)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void addOverlay() {
+        try {
+            if (overlay != null || !Settings.canDrawOverlays(this)) {
+                return;
+            }
+            WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            View v = new View(this);
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    1, 1,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            wm.addView(v, lp);
+            overlay = v;
+        } catch (Exception e) {
+            overlay = null;
+        }
+    }
+
+    private void removeOverlay() {
+        if (overlay != null) {
+            try {
+                ((WindowManager) getSystemService(WINDOW_SERVICE)).removeView(overlay);
+            } catch (Exception ignored) {
+            }
+            overlay = null;
+        }
+    }
+
+    private byte[] http(String path, String body) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url + path).openConnection();
+        c.setRequestMethod("POST");
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(60000);
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json");
+        c.setRequestProperty("Authorization", "Bearer " + token);
+        c.setRequestProperty("User-Agent", "AVI-App/1.0");
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(body.getBytes(StandardCharsets.UTF_8));
+        }
+        int code = c.getResponseCode();
+        InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        if (is != null) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                bo.write(buf, 0, n);
+            }
+            is.close();
+        }
+        if (code >= 400) {
+            throw new Exception("Server " + code + ": " + new String(bo.toByteArray(), StandardCharsets.UTF_8));
+        }
+        return bo.toByteArray();
+    }
+
+    private void play(File f) {
+        if (!running) {
+            return;
+        }
+        releasePlayer();
+        try {
+            player = new MediaPlayer();
+            player.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build());
+            player.setDataSource(f.getAbsolutePath());
+            player.setOnCompletionListener(mp -> {
+                releasePlayer();
+                finishPlayback(300);
+            });
+            player.setOnErrorListener((mp, what, extra) -> {
+                releasePlayer();
+                finishPlayback(300);
+                return true;
+            });
+            player.prepare();
+            player.start();
+        } catch (Exception e) {
+            releasePlayer();
+            setStatus("Play error: " + e.getMessage());
+            finishPlayback(1000);
+        }
+    }
+
+    private void releasePlayer() {
+        if (player != null) {
+            try {
+                player.release();
+            } catch (Exception ignored) {
+            }
+            player = null;
+        }
+    }
+
+    private void resumeWake(long delay) {
+        main.postDelayed(() -> {
+            if (!running) {
+                return;
+            }
+            destroyCmd();
+            startWake();
+        }, delay);
+    }
+}
