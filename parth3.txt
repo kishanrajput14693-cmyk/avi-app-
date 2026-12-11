@@ -1,0 +1,328 @@
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                bo.write(buf, 0, n);
+            }
+            is.close();
+        }
+        if (code >= 400) {
+            throw new Exception("Server " + code + ": " + new String(bo.toByteArray(), StandardCharsets.UTF_8));
+        }
+        return bo.toByteArray();
+    }
+
+    private void destroyCmd() {
+        cmdGen++;
+        if (cmdRec != null) {
+            try {
+                cmdRec.destroy();
+            } catch (Exception ignored) {
+            }
+            cmdRec = null;
+        }
+    }
+
+    private final RecognitionListener cmdListener = new RecognitionListener() {
+        @Override
+        public void onReadyForSpeech(Bundle params) {
+            setStatus("Ab boliye...");
+        }
+
+        @Override
+        public void onBeginningOfSpeech() {
+        }
+
+        @Override
+        public void onRmsChanged(float rmsdB) {
+        }
+
+        @Override
+        public void onBufferReceived(byte[] buffer) {
+        }
+
+        @Override
+        public void onEndOfSpeech() {
+        }
+
+        @Override
+        public void onPartialResults(Bundle partialResults) {
+        }
+
+        @Override
+        public void onEvent(int eventType, Bundle params) {
+        }
+
+        @Override
+        public void onError(int error) {
+            if (state != CMD) {
+                return;
+            }
+            main.removeCallbacks(cmdTimeout);
+            boolean quiet = error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                    || error == SpeechRecognizer.ERROR_NO_MATCH;
+            if (conversation && quiet && listenTries < 2 && !mediaActive()) {
+                listenTries++;
+                setStatus("Boliye... (dobara sun raha hoon)");
+                main.postDelayed(() -> {
+                    if (running && state == CMD) {
+                        destroyCmd();
+                        startCommand();
+                    }
+                }, 300);
+                return;
+            }
+            whyEnded("Kuch sunai nahi diya (code " + error + ")");
+            if (firstListen) {
+                firstListen = false;
+                if (quiet) {
+                    announce("Mujhe kuch sunai nahi diya.");
+                } else {
+                    announce("Sunne mein dikkat aayi. Code " + error + ".");
+                }
+            }
+            resumeWake(600);
+        }
+
+        @Override
+        public void onResults(Bundle results) {
+            if (state != CMD) {
+                return;
+            }
+            main.removeCallbacks(cmdTimeout);
+            listenTries = 0;
+            firstListen = false;
+            ArrayList<String> list = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+            if (list == null || list.isEmpty() || list.get(0).trim().isEmpty()) {
+                resumeWake(300);
+                return;
+            }
+            final String text = list.get(0).trim();
+            if (isEndPhrase(text)) {
+                state = BUSY;
+                conversation = false;
+                speakLocal("Theek hai. Jab zaroorat ho, AVI bolna.");
+                return;
+            }
+            state = BUSY;
+            setStatus("Aapne kaha: " + text);
+            io.execute(() -> ask(text));
+        }
+    };
+
+    // ---------------------------------------------------------------- AVI worker + voice
+
+    private void ask(String text) {
+        String answer;
+        ArrayList<JSONObject> acts = new ArrayList<>();
+        try {
+            String body = new JSONObject().put("query", text).put("chat_id", "app").toString();
+            byte[] r = http("/api/chat", body);
+            JSONObject o = new JSONObject(new String(r, StandardCharsets.UTF_8));
+            answer = o.optString("answer", "");
+            JSONArray arr = o.optJSONArray("actions");
+            if (arr != null) {
+                for (int k = 0; k < arr.length(); k++) {
+                    JSONObject a = arr.optJSONObject(k);
+                    if (a != null) {
+                        acts.add(a);
+                    }
+                }
+            }
+            if (answer.trim().isEmpty()) {
+                throw new Exception("AVI ne khali jawab diya");
+            }
+        } catch (Exception e) {
+            setStatus("Error: " + e.getMessage());
+            resumeWake(2500);
+            return;
+        }
+        pending = acts;
+        setStatus("AVI: " + answer);
+        speakAnswer(answer);
+    }
+
+    private void speakAnswer(final String spoken) {
+        if (System.currentTimeMillis() < skipElevenUntil) {
+            main.post(() -> speakLocal(spoken));
+            return;
+        }
+        try {
+            String sbody = new JSONObject().put("text", spoken).toString();
+            byte[] audio = http("/api/speak", sbody);
+            final File f = new File(getCacheDir(), "reply.mp3");
+            try (FileOutputStream fo = new FileOutputStream(f)) {
+                fo.write(audio);
+            }
+            main.post(() -> play(f));
+        } catch (Exception e) {
+            String msg = String.valueOf(e.getMessage()).toLowerCase();
+            if (msg.contains("quota") || msg.contains("credit") || msg.contains("402") || msg.contains("429")) {
+                skipElevenUntil = System.currentTimeMillis() + 10 * 60 * 1000;
+            }
+            main.post(() -> speakLocal(spoken));
+        }
+    }
+
+    // ---------------------------------------------------------------- announcements (AVI bolta hai khud)
+
+    static void postAnnouncement(final String text) {
+        final AviService svc = instance;
+        if (svc != null && running) {
+            svc.main.post(() -> svc.announce(text));
+        }
+    }
+
+    private void announce(String text) {
+        if (!running || text == null || text.trim().isEmpty()) {
+            return;
+        }
+        if (announceQ.size() < 5) {
+            announceQ.add(text);
+        }
+        tryAnnounce();
+    }
+
+    private void tryAnnounce() {
+        if (!running || announceQ.isEmpty() || state != WAKE) {
+            return;
+        }
+        String t = announceQ.remove(0);
+        conversation = false;
+        state = BUSY;
+        stopWake();
+        speakLocal(t);
+    }
+
+    private void reg(BroadcastReceiver r, IntentFilter f) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(r, f, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(r, f);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private final BroadcastReceiver batteryReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context ctx, Intent i) {
+            int level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+            int st = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+            if (level < 0 || scale <= 0) {
+                return;
+            }
+            int pct = level * 100 / scale;
+            boolean charging = st == BatteryManager.BATTERY_STATUS_CHARGING
+                    || st == BatteryManager.BATTERY_STATUS_FULL;
+            if (charging) {
+                lastLowBucket = 100;
+                return;
+            }
+            int bucket = pct <= 5 ? 5 : (pct <= 10 ? 10 : (pct <= 20 ? 20 : 100));
+            if (bucket < lastLowBucket) {
+                lastLowBucket = bucket;
+                if (bucket <= 20) {
+                    announce("Battery sirf " + pct + " percent bachi hai. Charger laga do.");
+                }
+            }
+        }
+    };
+
+    private final BroadcastReceiver phoneReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context ctx, Intent i) {
+            String st = i.getStringExtra(TelephonyManager.EXTRA_STATE);
+            if (st == null) {
+                return;
+            }
+            if (TelephonyManager.EXTRA_STATE_RINGING.equals(st)) {
+                if (ringAnnounced) {
+                    return;
+                }
+                String num = i.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER);
+                boolean hasLog = AviService.this.checkSelfPermission(Manifest.permission.READ_CALL_LOG)
+                        == PackageManager.PERMISSION_GRANTED;
+                if (num == null && hasLog) {
+                    return;
+                }
+                ringAnnounced = true;
+                if (num == null) {
+                    announce("Call aa raha hai.");
+                } else {
+                    String who = lookupName(num);
+                    if (who != null) {
+                        announce(who + " ka call aa raha hai.");
+                    } else {
+                        announce("Ek anjaan number se call aa raha hai.");
+                    }
+                }
+            } else {
+                ringAnnounced = false;
+            }
+        }
+    };
+
+    private String lookupName(String num) {
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return null;
+        }
+        Cursor c = null;
+        try {
+            Uri u = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(num));
+            c = getContentResolver().query(u,
+                    new String[]{ContactsContract.PhoneLookup.DISPLAY_NAME}, null, null, null);
+            if (c != null && c.moveToFirst()) {
+                return c.getString(0);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) {
+                c.close();
+            }
+        }
+        return null;
+    }
+
+    // ---------------------------------------------------------------- subah ki briefing (9 baje)
+
+    private static final int BRIEF_HOUR = 9;
+
+    private final Runnable ticker = new Runnable() {
+        @Override
+        public void run() {
+            if (!running) {
+                return;
+            }
+            checkBriefing();
+            main.postDelayed(this, 30000);
+        }
+    };
+
+    private void checkBriefing() {
+        Calendar c = Calendar.getInstance();
+        int h = c.get(Calendar.HOUR_OF_DAY);
+        int m = c.get(Calendar.MINUTE);
+        String today = c.get(Calendar.YEAR) + "-" + c.get(Calendar.DAY_OF_YEAR);
+        SharedPreferences sp = getSharedPreferences("avi", MODE_PRIVATE);
+        if (h == BRIEF_HOUR && m < 30 && !today.equals(sp.getString("briefDay", ""))) {
+            if (state == WAKE) {
+                sp.edit().putString("briefDay", today).apply();
+                startBriefing();
+            }
+        }
+    }
+
+    private void briefNow() {
+        if (running && state == WAKE) {
+            startBriefing();
+        }
+    }
+
+    private void startBriefing() {
+        state = BUSY;
+        stopWake();
+        setStatus("Subah ki briefing taiyaar ho rahi hai...");
+        io.execute(this::briefingTask);
+    }
