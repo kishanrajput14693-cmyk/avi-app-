@@ -1,0 +1,155 @@
+        if (AviAccess.instance == null) {
+            return needAccess();
+        }
+        schedule(() -> {
+            AviAccess ax = AviAccess.instance;
+            if (ax == null) {
+                report(needAccess());
+                return;
+            }
+            report(ax.tapText(text, false) ? "Tap kiya: " + text : "Button nahi mila: " + text);
+        }, 1000);
+        return "Tap karunga: " + text;
+    }
+
+    private static String uiType(JSONObject a) {
+        final String text = a.optString("text", "");
+        final boolean submit = a.optBoolean("submit", false);
+        if (text.isEmpty()) {
+            return "Likhne ke liye kuch nahi mila";
+        }
+        if (AviAccess.instance == null) {
+            return needAccess();
+        }
+        schedule(() -> {
+            AviAccess ax = AviAccess.instance;
+            if (ax == null) {
+                report(needAccess());
+                return;
+            }
+            report(ax.typeText(text, submit) ? "Likh diya: " + text : "Likhne ki jagah nahi mili");
+        }, 900);
+        return "Likhunga: " + text;
+    }
+
+    private static String uiSwipe(JSONObject a) {
+        final String dir = a.optString("direction", "");
+        if (AviAccess.instance == null) {
+            return needAccess();
+        }
+        schedule(() -> {
+            AviAccess ax = AviAccess.instance;
+            if (ax == null) {
+                report(needAccess());
+                return;
+            }
+            report(ax.swipe(dir) ? "Swipe: " + dir : "Swipe nahi hua");
+        }, 600);
+        return "Swipe karunga: " + dir;
+    }
+
+    private static String uiSystem(JSONObject a) {
+        final String name = a.optString("name", "");
+        if (AviAccess.instance == null) {
+            return needAccess();
+        }
+        schedule(() -> {
+            AviAccess ax = AviAccess.instance;
+            if (ax == null) {
+                report(needAccess());
+                return;
+            }
+            report(ax.system(name) ? "Ho gaya: " + name : "Ye nahi ho paya: " + name);
+        }, 800);
+        return "Karunga: " + name;
+    }
+
+    private static String uiLike() {
+        if (AviAccess.instance == null) {
+            return needAccess();
+        }
+        schedule(() -> {
+            AviAccess ax = AviAccess.instance;
+            if (ax == null) {
+                report(needAccess());
+                return;
+            }
+            report(ax.doubleTapCenter() ? "Like kiya" : "Like nahi hua");
+        }, 600);
+        return "Like karunga";
+    }
+
+    private static String uiWait(JSONObject a) {
+        int ms = a.optInt("ms", 1000);
+        if (ms < 200) {
+            ms = 200;
+        }
+        if (ms > 5000) {
+            ms = 5000;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (nextAt < now) {
+            nextAt = now;
+        }
+        nextAt += ms;
+        return "Ruk raha hoon " + ms + " ms";
+    }
+
+    private static String whatsapp(final Context c, JSONObject a) throws Exception {
+        final String text = a.optString("text", "").trim();
+        if (text.isEmpty()) {
+            return "Message likha nahi mila";
+        }
+        String number = a.optString("number", "").replaceAll("[^0-9]", "");
+        String name = a.optString("name", "").trim();
+        if (number.isEmpty()) {
+            if (!hasContactsPermission(c)) {
+                return "Contacts ki permission nahi hai (Settings > Apps > AVI > Permissions > Contacts)";
+            }
+            String found = findNumber(c, name);
+            if (found == null) {
+                return "Contact nahi mila: " + name;
+            }
+            number = found.replaceAll("[^0-9]", "");
+        }
+        if (number.length() == 11 && number.startsWith("0")) {
+            number = number.substring(1);
+        }
+        if (number.length() == 10) {
+            number = "91" + number;
+        }
+        if (number.length() < 8) {
+            return "Number sahi nahi hai";
+        }
+        final Uri u = Uri.parse("https://wa.me/" + number + "?text=" + URLEncoder.encode(text, "UTF-8"));
+        final boolean access = AviAccess.instance != null;
+        schedule(() -> {
+            Intent i = new Intent(Intent.ACTION_VIEW, u);
+            i.setPackage("com.whatsapp");
+            try {
+                start(c, i);
+            } catch (Exception e) {
+                try {
+                    Intent j = new Intent(Intent.ACTION_VIEW, u);
+                    j.setPackage("com.whatsapp.w4b");
+                    start(c, j);
+                } catch (Exception e2) {
+                    try {
+                        start(c, new Intent(Intent.ACTION_VIEW, u));
+                    } catch (Exception e3) {
+                        report("WhatsApp khul nahi paya");
+                        return;
+                    }
+                }
+            }
+            AviAccess ax = AviAccess.instance;
+            if (ax != null) {
+                ax.retryTap("send|भेजें|भेजे", true, 6, 1800);
+                report("WhatsApp khul gaya, Send dabane ki koshish kar raha hoon");
+            } else {
+                report("WhatsApp khul gaya. Accessibility allow karo tab Send khud dabega");
+            }
+        }, 3500);
+        return access ? "WhatsApp message bhej raha hoon" : "WhatsApp message taiyaar (Send khud dabana padega)";
+    }
+}
